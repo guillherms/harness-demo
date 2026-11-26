@@ -1,155 +1,148 @@
-# Harness — Entrega sequencial de N histórias
+# Gate humano de Code Review no Devin CLI (mesmo em Bypass)
 
-Instruções para ajustar o kit de harness. Leia tudo antes de alterar qualquer coisa e me mostre o plano de mudanças antes de implementar.
+## Motivação
 
-## Objetivo
+No **bypass mode** (`/bypass`, `/yolo`, `--permission-mode bypass`) o Devin CLI aprova automaticamente **todas** as chamadas de ferramenta (edit, exec etc.). Com isso, os "steps humanos" do fluxo que estão só como instrução no prompt/skill ("pare e peça aprovação") viram **soft gates**: o modelo pode decidir pular.
 
-Executar N histórias do Jira **em sequência**, uma por vez. Cada história parte de uma `develop` que já contém a história anterior. Assim o código entregue vira contexto para a próxima, sem duplicação e com menos conflitos de merge. A participação humana fica concentrada no **início** (refinamento) e na **validação da revisão** de cada história.
+Objetivo: garantir que, no fluxo **desenvolver → code review**, o agente seja **obrigado a parar** para eu ler o review e decidir o que corrigir, mesmo rodando em bypass.
 
-## Princípios
+## Opções avaliadas
 
-1. **O loop é código, não LLM.** A sequência das histórias e as pausas para aprovação humana ficam num script bash. O agente não decide qual história vem depois.
-2. **Contexto limpo por história.** Cada etapa roda numa sessão nova (`devin -p`). O estado vive em arquivos, não na conversa.
-3. **O kit é genérico, o projeto alvo é específico.** O kit não pode conter regras de um repositório específico. Ele só sabe *onde procurar* as regras.
-4. **Quem move arquivos de status é o script.** O agente escreve o conteúdo e o bash faz o `mv`.
+| Mecanismo | Funciona no bypass? | Observação |
+|---|---|---|
+| Regras `ask`/`deny` da **organização** (Team Settings) | Sim (documentado) | Depende do admin |
+| Regras `ask` no `.devin/config.json` (projeto) | Não confirmado na doc | Testar antes de confiar |
+| Hook `PreToolUse` com `block` | Sim (hook roda antes da tool, independe do modo) | Bloqueia, não "pergunta" — na prática vira "pare e me chame" |
+| Instrução no prompt/skill | Soft | Modelo pode pular |
 
-## Estrutura
+**Escolha:** hooks (`PostToolUse` + `PreToolUse`) criando uma trava baseada em arquivo.
 
-### No kit (reutilizável entre repositórios)
+## Arquitetura do fluxo
 
-```
-.agents/skills/
-├── buscar-historia/SKILL.md     # MCP Jira → salva .md da história
-├── tech-lead/SKILL.md           # refina a história contra o checklist
-├── triagem/SKILL.md             # simples ou difícil
-├── sdd-simples/SKILL.md
-├── sdd-completo/SKILL.md
-└── revisor/SKILL.md             # revisa o diff contra o checklist
-docs/harness/checklists/
-├── endpoint.md
-└── listener-sqs.md
-scripts/
-├── entregar.sh                  # orquestrador
-└── aguardar-esteira.sh          # bloqueia até a esteira terminar
-```
+Orquestrador (agente principal) coordenando dois subagentes:
 
-### No projeto alvo
+- **Dev** — implementa (contexto próprio, focado).
+- **Revisor** — faz o review com contexto limpo (não viu o raciocínio que gerou o código).
 
 ```
-AGENTS.md                         # curto, aponta para .harness/ e docs/harness/
-.harness/
-├── features/                     # VERSIONADO
-│   └── <EPICO>.md                # regras específicas do épico
-└── historias/                    # NO .gitignore
-    ├── a-fazer/
-    ├── fazendo/
-    ├── feito/
-    └── bloqueado/
+Orquestrador
+ ├─ Dev (implementa)
+ ├─ Revisor (review no diff) → retorna texto
+ ├─ Orquestrador escreve .devin/reviews/<branch>-r1.md → LOCK
+ │     (eu leio, decido, removo o lock)
+ ├─ Dev (corrige com spec + review + decisões)
+ ├─ Revisor (só o delta + rodadas anteriores) → r2 → LOCK
+ └─ ... até não ter bloqueantes ou atingir o teto de rodadas
 ```
 
-## Formato do arquivo de história
+Regras importantes:
 
-`.harness/historias/<status>/<ID>.md`
+- **O orquestrador escreve o arquivo de review**, não o subagente. Garante que o hook dispare (não sei se hooks disparam dentro de subagentes) e evita travar o revisor antes de ele devolver o resultado.
+- **Lock ativo = nada de edit, exec nem chamada de subagente.** Senão o orquestrador contorna a trava chamando o Dev de novo.
+- **O agente nunca decide sozinho que o review foi resolvido.** Só eu removo o lock.
+
+## Hooks
+
+### `.devin/hooks.v1.json`
+
+```json
+{
+  "PostToolUse": [
+    { "matcher": "edit", "hooks": [{ "type": "command", "command": "./.devin/hooks/lock-on-review.sh" }] }
+  ],
+  "PreToolUse": [
+    { "matcher": "edit", "hooks": [{ "type": "command", "command": "./.devin/hooks/review-gate.sh" }] },
+    { "matcher": "exec", "hooks": [{ "type": "command", "command": "./.devin/hooks/review-gate.sh" }] },
+    { "matcher": "<TOOL-DE-SUBAGENTE>", "hooks": [{ "type": "command", "command": "./.devin/hooks/review-gate.sh" }] }
+  ]
+}
+```
+
+### `.devin/hooks/lock-on-review.sh`
+
+Cria o lock quando um arquivo de review é escrito.
+
+```bash
+#!/usr/bin/env bash
+input=$(cat)
+if echo "$input" | grep -q '.devin/reviews/'; then
+  touch "$DEVIN_PROJECT_DIR/.devin/review.lock"
+fi
+exit 0
+```
+
+### `.devin/hooks/review-gate.sh`
+
+Bloqueia enquanto o lock existir.
+
+```bash
+#!/usr/bin/env bash
+cat > /dev/null
+[ -f "$DEVIN_PROJECT_DIR/.devin/review.lock" ] || exit 0
+echo '{"decision":"block","reason":"Code review pendente em .devin/reviews/. PARE agora: avise o usuário e aguarde ele revisar, ajustar e remover .devin/review.lock. Não tente contornar."}'
+exit 0
+```
+
+> Lembrar: `chmod +x .devin/hooks/*.sh`
+
+### `.gitignore`
+
+```
+.devin/review.lock
+.devin/reviews/
+```
+
+## Template do review (`.devin/reviews/<branch>-rN.md`)
 
 ```markdown
----
-id: JIRA-1
-epico: JIRA-100
-tipo: listener-sqs        # endpoint | listener-sqs | lambda | ...
-status: buscada           # buscada → em-refinamento → pronta
----
-## Original (Jira)
-<texto exatamente como veio do Jira; nunca alterar>
+# Code Review — <branch> — rodada N
 
-## Refinamento (tech lead)
-### Perguntas e respostas
-- <pergunta> → <resposta>
+## Bloqueantes
+- [ ] arquivo:linha — problema — sugestão
 
-### História refinada
-<versão final que o dev deve seguir>
+## Melhorias
+- [ ] ...
 
-## Revisão
-<apontamentos do revisor e decisão humana>
+## Nits
+- [ ] ...
+
+## Decisão do dev
+<!-- eu preencho: o que corrigir (eu ou agente), o que rejeitei e por quê -->
 ```
 
-Regras:
-- **buscar-historia** salva apenas ID, épico, título, descrição e critérios de aceite. Não salvar metadados, histórico nem comentários do Jira.
-- O MCP do Jira é consultado **uma vez só**, nesta etapa. As etapas seguintes leem apenas o `.md`.
-- O **dev** lê apenas a seção "História refinada" e o arquivo da feature.
+Por que ter o arquivo:
 
-## Arquivo de feature (regras por épico)
+- **Gatilho determinístico** do gate (o hook precisa de algo concreto).
+- **Leitura com calma**, lado a lado com o diff na IDE.
+- **Handoff** entre mim, Revisor e Dev — sobrevive a compactação de contexto e `/resume`. O Dev volta sem memória a cada chamada; o arquivo é o contexto dele.
 
-`.harness/features/<EPICO>.md`. Exemplo:
+## Volta das correções (loop)
 
-```markdown
-# Feature: JIRA-100
-## Regras de LocalStack
-- Mensagens de teste desta feature ficam em localstack/mensagens/JIRA-100/
-- Não alterar nem reaproveitar mensagens fora dessa subpasta (fluxo legado)
-```
+1. Eu preencho "Decisão do dev" (ex.: "itens 2 e 4: corrige", "item 3: rejeitado porque X") e faço o que eu quiser na mão.
+2. `rm .devin/review.lock` e mando "continua".
+3. Orquestrador chama o **Dev** com: spec/plano original + review da rodada + minhas decisões + instrução *"aplique só os itens marcados; não mexa no resto"*.
+4. Orquestrador chama o **Revisor só no delta** (diff desde o review anterior), lendo as rodadas anteriores para não reabrir o que rejeitei com justificativa.
+5. Nova rodada em **arquivo novo** (`-r2`, `-r3`) → lock de novo. O agente nunca edita review antigo (senão relocka no meio da correção + perde histórico).
+6. **Teto de 2–3 rodadas.** Se ainda houver bloqueante, para e escala pra mim (loop-breaking, evita ping-pong Dev ↔ Revisor).
 
-Regras:
-- Antes de desenvolver, o dev **sempre** carrega `.harness/features/<epico>.md`, se o arquivo existir.
-- Se o épico **não** tiver arquivo de feature, o tech lead pergunta: "Épico novo, tem alguma regra específica (LocalStack, pastas, convenções)?". Com a resposta, ele cria o arquivo.
-- O arquivo de feature é versionado junto com a primeira história do épico.
+## Instruções para o prompt/skill do orquestrador
 
-## Checklists
+- Ao terminar a implementação, chamar o Revisor passando o diff e os critérios (checklists do time).
+- Escrever o review em `.devin/reviews/<branch>-rN.md` **em uma única escrita** e encerrar o turno.
+- Ao retomar, ler a última rodada + "Decisão do dev" e delegar ao Dev só os itens marcados.
+- Nunca remover `.devin/review.lock`.
 
-Cada item do checklist tem uma origem:
+## Pendências para validar no Devin
 
-- `origem: história`: decisões que a história precisa trazer (nome da fila, payload, DLQ/retry, idempotência, regra de negócio). **O tech lead cobra estes itens.**
-- `origem: padrão`: o dev aplica sempre (log, exceções, testes, estrutura). O tech lead ignora estes itens.
+- [ ] Nome da tool de escrita: só `edit` ou existe `write` separada? (adicionar matcher se existir)
+- [ ] Nome da tool que dispara subagentes (para o matcher `<TOOL-DE-SUBAGENTE>`)
+- [ ] Hooks disparam para tools chamadas dentro de subagentes?
+- [ ] Formato do stdin do hook (campo do path no `tool_input`) — ajustar o `grep` se necessário
+- [ ] Regras `ask` de projeto valem em bypass? (se sim, é um reforço extra para `git push`, `terraform apply` etc.)
+- [ ] Testar: em bypass, escrever um review e confirmar que edit/exec/subagente ficam bloqueados
 
-Manutenção:
-- O revisor **sugere** itens novos. Só entram no checklist após aprovação humana.
-- Um item só vira regra se o problema for recorrente.
-- Se o item puder ser verificado por código (lint, teste, ArchUnit, hook), ele vira ferramenta e sai do checklist.
-- Marque a severidade: `bloqueante` ou `estilo`. O revisor só barra a entrega por item bloqueante.
+## Referências
 
-## Tech lead (inspirado no BMAD: SM + PO + Implementation Readiness)
-
-1. Lê o `.md` da história.
-2. Classifica o `tipo` e carrega o checklist correspondente.
-3. Filtra os itens `origem: história` e verifica se a história atende a todos.
-4. Pergunta ao humano o que falta, registra em "Perguntas e respostas" e escreve a "História refinada".
-5. Marca `status: pronta`.
-
-Esta etapa é **interativa** (sessão normal do `devin`, sem `-p`). Ela roda para **todas** as histórias antes do loop de desenvolvimento.
-
-## Fluxo por história (entregar.sh)
-
-```
-para cada história em a-fazer/ com status: pronta:
-  1. mv a-fazer/<ID>.md → fazendo/
-  2. git checkout develop && git pull          # obrigatório
-  3. git checkout -b feature/<ID>
-  4. devin -p: triagem → SDD (simples/completo) → implementar → testes. SEM commit.
-  5. devin -p: revisor revisa o diff contra o checklist e grava os apontamentos no .md
-  6. humano lê os apontamentos e aprova (s/n)
-       n → mv para bloqueado/, para o script
-  7. commit + push
-  8. aguardar-esteira.sh feature/<ID>          # comando bloqueante, não polling do agente
-       falhou → mv para bloqueado/, para o script (o agente NÃO tenta corrigir em loop)
-  9. merge feature/<ID> → develop (via PR na plataforma, se for o padrão do time)
- 10. mv fazendo/<ID>.md → feito/
-```
-
-Limite do loop dev ↔ revisor: **no máximo 2 tentativas**. Depois disso, a história vai para `bloqueado/` e a decisão fica com o humano.
-
-## Observações sobre o Devin CLI
-
-- `devin -p` é não interativo. Ferramentas que precisariam de aprovação são **negadas silenciosamente**. Antes de rodar, libere nas permissões: git, build/testes do projeto e o MCP do Jira.
-- Em scripts, use `--respect-workspace-trust false`.
-- Prompts longos podem ir via `--prompt-file`.
-- Plataforma Git: use o CLI (`gh`/`glab`) se estiver autenticado na conta corporativa. Se não estiver, use o MCP do Git dentro de uma etapa `devin -p`, com `sleep` no bash entre as consultas para não gastar rodadas do agente.
-
-## Métricas a registrar por história
-
-- Intervenções humanas (quantas e onde)
-- Apontamentos do revisor
-- Consumo (ACU/tokens)
-- Onde o fluxo quebrou
-
-## Fora do escopo agora
-
-Dynamic workflows (não habilitado na org), Managed Devins, LangGraph e Step Functions. Registrar ideias novas em `ideias.md`, sem implementar.
+- Permissões: https://docs.devin.ai/cli/reference/permissions
+- Hooks (overview): https://docs.devin.ai/cli/extensibility/hooks/overview
+- Lifecycle hooks: https://docs.devin.ai/cli/extensibility/hooks/lifecycle-hooks
