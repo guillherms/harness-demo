@@ -1,215 +1,131 @@
-# Gates humanos orientados a artefato no Devin CLI (mesmo em Bypass)
+# Cenários BDD – Listeners SQS
 
-## Motivação
+Os testes rodam **só em homologação**, contra a aplicação já deployada. A pipeline não sobe a aplicação: só publica mensagens e valida o efeito via **S3** e **SQS**.
 
-No **bypass mode** (`/bypass`, `/yolo`, `--permission-mode bypass`) o Devin CLI aprova automaticamente **todas** as chamadas de ferramenta (edit, exec etc.). Com isso, os "steps humanos" do fluxo que estão só como instrução no prompt/skill ("pare e peça aprovação") viram **soft gates**: o modelo pode decidir pular.
+## Regras gerais
 
-Objetivo: garantir que o agente seja **obrigado a parar** nos pontos do fluxo onde a minha decisão importa, mesmo rodando em bypass.
+- **Key única por cenário:** gere um id (`bdd-<uuid>`) no `@Before` e use em todas as keys (`bdd/<id>/arquivo.txt`). É isso que permite achar a *sua* mensagem num ambiente compartilhado.
+- **Sem purge de fila:** homologação é compartilhada, e o purge pode apagar mensagens de outros (e até a sua).
+- **Sem `Thread.sleep`:** toda espera é feita com Awaitility (`atMost` + `pollInterval`).
+- **Limpeza:** no `@After`, apague o que o cenário criou no S3 (arquivo de entrada e Excel gerado).
+- **Timeout da DLQ:** ~ `maxReceiveCount × visibility timeout` + folga. Com 3 tentativas e VT de 2 min, o timeout fica em ~8 min.
 
-## Princípio
-
-**O estado do fluxo mora em arquivos `.md`, não na cabeça do agente.** Cada fase gera um artefato, que é ao mesmo tempo:
-
-- **handoff** para a fase seguinte (subagentes voltam sem memória; o artefato é o contexto deles);
-- **registro** do que foi decidido (sobrevive a compactação de contexto e `/resume`);
-- **gatilho de gate**, quando a fase exige decisão humana.
-
-**Nem todo artefato é gate.** Gate só onde um erro custa caro depois. Gate demais → viro carimbador e aprovo sem ler.
-
-## Fluxo e gates
-
-| Fase | Quem | Artefato | Gate? |
-|---|---|---|---|
-| 1. Buscar história | MCP | `historia.md` | Não — cópia da fonte |
-| 2. Questionar a história | Agente **Tech Lead** | `decisoes-tech-lead.md` | **Sim** |
-| 3. Desenvolvimento | Subagente **Dev** | código (+ `plano.md` opcional) | Não (`/plan` se quiser) |
-| 4. Code review | Subagente **Revisor** | `review-rN.md` | **Sim** (por rodada) |
-
-Os dois gates principais:
-
-- **Tech Lead** — o mais valioso. História mal definida vira retrabalho pra mim. O Tech Lead lê a história e levanta dúvidas, ambiguidades, riscos e decisões técnicas em aberto; eu respondo **antes** de qualquer linha de código. O desenvolvimento só começa com a história fechada.
-- **Code review** — eu leio o review e decido o que corrigir (eu, o agente, ou rejeitar com justificativa).
-
-```
-Orquestrador
- ├─ MCP → historia.md
- ├─ Tech Lead → decisoes-tech-lead.md (status: pendente) → GATE
- │     (eu respondo as perguntas, marco status: aprovado)
- ├─ Dev (implementa com historia.md + decisoes-tech-lead.md)
- ├─ Revisor (diff + decisoes-tech-lead.md) → review-r1.md (status: pendente) → GATE
- │     (eu leio, preencho "Decisão do dev", marco status: aprovado)
- ├─ Dev (corrige só os itens marcados)
- ├─ Revisor (só o delta + rodadas anteriores) → review-r2.md → GATE
- └─ ... até não ter bloqueantes ou atingir o teto de rodadas
-```
-
-## Estrutura de pastas
-
-```
-.devin/artifacts/<id-historia>/
-  historia.md
-  decisoes-tech-lead.md   ← gate
-  plano.md                (opcional)
-  review-r1.md            ← gate
-  review-r2.md            ← gate
-```
-
-## Mecanismo do gate (genérico)
-
-Todo artefato que é gate nasce com frontmatter `status: pendente`:
-
-```markdown
----
-fase: decisoes-tech-lead
-historia: <id>
-status: pendente   # eu troco para: aprovado
----
-```
-
-Um único hook `PreToolUse` procura qualquer artefato com `status: pendente`. Se existir, **bloqueia edit, exec e chamada de subagente**. Como o agente não consegue editar nada enquanto houver pendência, **só eu consigo aprovar** (editando o arquivo na IDE).
-
-Criar um gate novo = o agente gerar um artefato com `status: pendente`. Nenhum script novo.
-
-### Opções avaliadas (por que hooks)
-
-| Mecanismo | Funciona no bypass? | Observação |
-|---|---|---|
-| Regras `ask`/`deny` da **organização** (Team Settings) | Sim (documentado) | Depende do admin |
-| Regras `ask` no `.devin/config.json` (projeto) | Não confirmado na doc | Testar antes de confiar |
-| Hook `PreToolUse` com `block` | Sim (roda antes da tool, independe do modo) | Bloqueia, não "pergunta" — vira "pare e me chame" |
-| Instrução no prompt/skill | Soft | Modelo pode pular |
-
-### `.devin/hooks.v1.json`
-
-```json
-{
-  "PreToolUse": [
-    { "matcher": "edit", "hooks": [{ "type": "command", "command": "./.devin/hooks/human-gate.sh" }] },
-    { "matcher": "exec", "hooks": [{ "type": "command", "command": "./.devin/hooks/human-gate.sh" }] },
-    { "matcher": "<TOOL-DE-SUBAGENTE>", "hooks": [{ "type": "command", "command": "./.devin/hooks/human-gate.sh" }] }
-  ]
-}
-```
-
-> O matcher de subagente é obrigatório: sem ele o orquestrador contorna a trava chamando o Dev de novo.
-
-### `.devin/hooks/human-gate.sh`
-
-```bash
-#!/usr/bin/env bash
-cat > /dev/null
-DIR="$DEVIN_PROJECT_DIR/.devin/artifacts"
-[ -d "$DIR" ] || exit 0
-
-pend=$(grep -rlE --include='*.md' '^status:[[:space:]]*pendente' "$DIR" 2>/dev/null)
-[ -z "$pend" ] && exit 0
-
-files=$(echo "$pend" | sed "s|$DEVIN_PROJECT_DIR/||" | paste -sd ',' -)
-printf '{"decision":"block","reason":"Gate humano pendente: %s. PARE agora: avise o usuário e aguarde ele revisar e marcar status: aprovado. Não tente contornar."}\n' "$files"
-exit 0
-```
-
-> `chmod +x .devin/hooks/*.sh`
-
-Regra do orquestrador: **o artefato de gate é escrito pelo orquestrador, em uma única escrita, já com `status: pendente`** — a primeira escrita passa (ainda não há pendência), qualquer ação seguinte trava.
-
-## Templates
-
-### `decisoes-tech-lead.md`
-
-```markdown
----
-fase: decisoes-tech-lead
-historia: <id>
-status: pendente
 ---
 
-# Decisões do Tech Lead — <id> <título>
+## Fila 1 – processa o arquivo e publica no SNS
 
-## Entendimento da história
-<resumo em 3–5 linhas do que o Tech Lead entendeu>
+```gherkin
+# language: pt
+@homologacao @fila1
+Funcionalidade: Fila 1 - processa o arquivo e publica no SNS
 
-## Perguntas em aberto
-1. <pergunta> — **Resposta:** <eu preencho>
-2. ...
+  Cenário: Arquivo válido percorre o fluxo e gera o Excel
+    Dado um arquivo válido enviado ao bucket de entrada
+    Quando a mensagem com a key do arquivo é publicada na fila 1
+    Então um Excel deve ser gerado no bucket de saída
 
-## Ambiguidades / riscos
-- <ponto> — **Decisão:** <eu preencho>
-
-## Decisões técnicas propostas
-- <proposta> — [ ] aceito  [ ] ajustar: <como>
-
-## Fora do escopo
-- <o que não será feito nesta história>
-
-## Critérios de aceite consolidados
-- [ ] ...
+  Cenário: Key inexistente vai para a DLQ
+    Dado uma key que não existe no bucket de entrada
+    Quando a mensagem com essa key é publicada na fila 1
+    Então a mensagem deve chegar na DLQ da fila 1
 ```
 
-### `review-rN.md`
+### Como realizar
 
-```markdown
+**Cenário de sucesso**
+- **Dado:** faça um `S3.putObject` de um arquivo válido (guardado em `src/test/resources`) no bucket de entrada, com a key `bdd/<id>/<nome>`. Guarde a key no estado do cenário.
+- **Quando:** faça um `SQS.sendMessage` na URL da fila 1, com o payload no formato que o listener espera, preenchido com bucket e key.
+- **Então:** o efeito da fila 1 é uma publicação no SNS, que não dá pra ler direto. Por isso valide no **fim da cadeia** (SNS → fila 2 → Excel). Faça polling com `S3.listObjectsV2` no bucket de saída até aparecer um `.xlsx` criado depois do início do cenário (ou cujo nome contenha o id, se o nome derivar do arquivo de entrada).
+- **Atenção:** esse cenário depende da fila 2 funcionar. Se ele falhar e o cenário isolado da fila 2 passar, o problema está na fila 1 ou no SNS.
+
+**Cenário de erro**
+- **Dado:** só monte a key `bdd/<id>/nao-existe.txt`, sem fazer upload.
+- **Quando:** igual ao de sucesso.
+- **Então:** faça polling com `SQS.receiveMessage` na DLQ da fila 1 (até 10 mensagens, `waitTimeSeconds` 5, `visibilityTimeout` curto). Procure a mensagem cujo body contém o id. Quando achar, faça `deleteMessage` e passe.
+- **Pré-requisito:** o listener precisa **lançar exceção** quando a key não existe. Se ele só logar e seguir, a mensagem nunca chega na DLQ.
+
 ---
-fase: review
-historia: <id>
-rodada: N
-status: pendente
+
+## Fila 2 – gera o Excel a partir do arquivo
+
+```gherkin
+# language: pt
+@homologacao @fila2
+Funcionalidade: Fila 2 - gera o Excel a partir do arquivo
+
+  Cenário: Arquivo válido gera o Excel no bucket de saída
+    Dado um arquivo válido enviado ao bucket de entrada
+    Quando a mensagem com a key do arquivo é publicada na fila 2
+    Então um Excel deve ser gerado no bucket de saída
+
+  Cenário: Key inexistente vai para a DLQ
+    Dado uma key que não existe no bucket de entrada
+    Quando a mensagem com essa key é publicada na fila 2
+    Então a mensagem deve chegar na DLQ da fila 2
+```
+
+### Como realizar
+
+**Cenário de sucesso**
+- **Dado:** igual ao da fila 1.
+- **Quando:** faça o `SQS.sendMessage` **direto na fila 2**, pulando a fila 1 e o SNS. É isso que deixa o teste isolado.
+  - Se a fila 2 assina o SNS **sem raw message delivery**, o payload precisa vir no envelope do SNS (`{"Type":"Notification","Message":"<json escapado>"}`). Com raw delivery, é o JSON puro.
+- **Então:** igual ao da fila 1, com polling no bucket de saída até o `.xlsx` aparecer. Guarde a key do Excel pra apagar no `@After`.
+- **Atenção:** os cenários de sucesso da fila 1 e da fila 2 procuram Excel no mesmo bucket. Se rodarem em paralelo, um pode achar o Excel do outro. Use uma tag `@excel` + `exclusive-resources` do Cucumber, ou rode esses dois em sequência.
+
+**Cenário de erro**
+- Igual ao da fila 1, publicando na fila 2 e validando na DLQ da fila 2.
+
 ---
 
-# Code Review — <id> — rodada N
+## Fila 3 – atualiza o registro no banco
 
-## Aderência às decisões do Tech Lead
-- [ ] <decisão/critério> — atendido? onde?
+```gherkin
+# language: pt
+@homologacao @fila3
+Funcionalidade: Fila 3 - atualiza o registro no banco a partir do arquivo
 
-## Bloqueantes
-- [ ] arquivo:linha — problema — sugestão
+  Cenário: Arquivo válido é processado sem erro
+    Dado um arquivo válido enviado ao bucket de entrada
+    Quando a mensagem com a key do arquivo é publicada na fila 3
+    Então a mensagem não deve chegar na DLQ da fila 3
 
-## Melhorias
-- [ ] ...
-
-## Nits
-- [ ] ...
-
-## Decisão do dev
-<!-- eu preencho: itens que o agente corrige, itens que eu corrijo, itens rejeitados e por quê -->
+  Cenário: Key inexistente vai para a DLQ
+    Dado uma key que não existe no bucket de entrada
+    Quando a mensagem com essa key é publicada na fila 3
+    Então a mensagem deve chegar na DLQ da fila 3
 ```
 
-## Volta das correções (loop do review)
+### Como realizar
 
-1. Preencho "Decisão do dev" (ex.: "itens 2 e 4: agente corrige", "item 3: rejeitado porque X"), faço o que quiser na mão e marco `status: aprovado`.
-2. Mando "continua".
-3. Orquestrador chama o **Dev** com: `historia.md` + `decisoes-tech-lead.md` + review da rodada + instrução *"aplique só os itens marcados para o agente; não mexa no resto"*.
-4. Orquestrador chama o **Revisor só no delta** (diff desde o review anterior), lendo as rodadas anteriores para não reabrir o que rejeitei com justificativa.
-5. Nova rodada sempre em **arquivo novo** (`review-r2.md`…). O agente nunca edita artefato antigo — preserva o histórico.
-6. **Teto de 2–3 rodadas.** Se ainda houver bloqueante, para e escala pra mim (loop-breaking, evita ping-pong Dev ↔ Revisor).
+**Cenário de sucesso**
+- **Dado / Quando:** igual às outras filas, publicando na fila 3.
+- **Então:** o banco não é acessível pela pipeline, então a validação é por **ausência de erro**. Use `await().during(timeoutDlq)` checando a DLQ da fila 3 periodicamente (a cada ~30s). O cenário passa se a mensagem com o id **não** aparecer durante todo o tempo de retry.
+- **Limitação:** isso prova que o listener não quebrou, não que gravou o valor certo. A regra de negócio (o que é gravado) fica com os testes unitários.
+- **Tempo:** esse cenário sempre espera o timeout inteiro. Rodar os cenários em paralelo reduz o tempo total da suíte.
 
-## Instruções para o prompt/skill do orquestrador
+**Cenário de erro**
+- Igual às outras filas, publicando na fila 3 e validando na DLQ da fila 3.
 
-- Buscar a história via MCP e salvar em `.devin/artifacts/<id>/historia.md`.
-- Chamar o Tech Lead; escrever `decisoes-tech-lead.md` com `status: pendente` em uma única escrita e encerrar o turno.
-- Ao retomar, o Dev recebe `historia.md` + `decisoes-tech-lead.md` aprovado como fonte de verdade.
-- Ao fim da implementação, chamar o Revisor passando o diff, `decisoes-tech-lead.md` e os checklists do time; escrever `review-rN.md` com `status: pendente` e encerrar o turno.
-- Nunca alterar `status` de artefato. Nunca editar artefato de rodada anterior.
+---
 
-## `.gitignore` (decidir)
+## Steps a implementar (reaproveitados pelas 3 filas)
 
-Versionar `.devin/artifacts/` vira documentação viva das decisões por história. Se não quiser no repo:
+| Step | Implementação |
+|------|---------------|
+| `um arquivo válido enviado ao bucket de entrada` | `S3.putObject` em `bdd/<id>/<nome>` |
+| `uma key que não existe no bucket de entrada` | só monta a key, sem upload |
+| `a mensagem ... é publicada na fila {int}` | `SQS.sendMessage` com payload por fila (template com bucket/key) |
+| `um Excel deve ser gerado no bucket de saída` | polling com `S3.listObjectsV2` no bucket de saída |
+| `a mensagem deve chegar na DLQ da fila {int}` | polling com `SQS.receiveMessage` na DLQ, procurando o id + `deleteMessage` |
+| `a mensagem não deve chegar na DLQ da fila {int}` | `await().during(...)` garantindo que o id não aparece na DLQ |
 
-```
-.devin/artifacts/
-```
+## Configuração necessária
 
-## Pendências para validar no Devin
-
-- [ ] Nome da tool de escrita: só `edit` ou existe `write` separada? (adicionar matcher se existir)
-- [ ] Nome da tool que dispara subagentes (para o matcher `<TOOL-DE-SUBAGENTE>`)
-- [ ] Hooks disparam para tools chamadas dentro de subagentes?
-- [ ] O `block` via JSON no stdout com `exit 0` funciona? (alternativa documentada: `exit 2`)
-- [ ] Regras `ask` de projeto valem em bypass? (reforço extra para `git push`, `terraform apply` etc.)
-- [ ] Teste: em bypass, gerar artefato com `status: pendente` e confirmar que edit/exec/subagente ficam bloqueados; trocar para `aprovado` e confirmar que libera.
-
-## Referências
-
-- Permissões: https://docs.devin.ai/cli/reference/permissions
-- Hooks (overview): https://docs.devin.ai/cli/extensibility/hooks/overview
-- Lifecycle hooks: https://docs.devin.ai/cli/extensibility/hooks/lifecycle-hooks
+- **Variáveis de ambiente:** bucket de entrada, bucket/prefixo de saída, URL de cada fila e de cada DLQ, timeouts.
+- **Role da pipeline (via OIDC):**
+  - S3 `PutObject`/`DeleteObject` em `bdd/*` no bucket de entrada
+  - S3 `ListBucket`/`DeleteObject` no bucket de saída
+  - SQS `SendMessage` nas filas
+  - SQS `ReceiveMessage`/`DeleteMessage` nas DLQs
+- **Notificação do S3:** se o bucket de entrada dispara a fila 1 automaticamente, exclua o prefixo `bdd/` da notificação. Senão, o upload do teste gera um processamento duplicado.
